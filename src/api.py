@@ -22,15 +22,17 @@ d’inférence léger.
 
 
 import json
+import re
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Optional
 
 
 import joblib
 import pandas as pd
-from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel, Field
+from fastapi import FastAPI, Header, HTTPException, Response
+from pydantic import BaseModel, Field, field_validator
 
 
 # ---------------------------------------------------------------------------
@@ -43,6 +45,50 @@ MODELS_DIR: Path = ROOT / "models"
 REGISTRY_DIR: Path = ROOT / "registry"
 CURRENT_MODEL_PATH: Path = REGISTRY_DIR / "current_model.txt"
 LOG_PATH: Path = ROOT / "logs" / "predictions.log"
+
+
+# ---------------------------------------------------------------------------
+# Règles du request_id
+# ---------------------------------------------------------------------------
+
+
+REQUEST_ID_HEADER: str = "X-Request-ID"
+REQUEST_ID_MAX_LEN: int = 64
+# Lettres, chiffres, '.', '_' et '-' uniquement : pas d'espaces ni de
+# caractères spéciaux qui pourraient polluer les logs.
+REQUEST_ID_PATTERN: re.Pattern[str] = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def normalize_request_id(value: Optional[str]) -> Optional[str]:
+    """
+    Nettoie et valide un request_id fourni par le client.
+
+
+    Retour
+    ------
+    Optional[str]
+        L'identifiant nettoyé, ou None s'il est absent ou vide.
+
+
+    Exceptions
+    ----------
+    ValueError
+        Si l'identifiant est trop long ou contient des caractères interdits.
+    """
+    if value is None:
+        return None
+    value = value.strip()
+    if not value:
+        return None
+    if len(value) > REQUEST_ID_MAX_LEN:
+        raise ValueError(
+            f"request_id trop long (max {REQUEST_ID_MAX_LEN} caractères)."
+        )
+    if not REQUEST_ID_PATTERN.match(value):
+        raise ValueError(
+            "request_id invalide : caractères autorisés A-Z, a-z, 0-9, '.', '_', '-'."
+        )
+    return value
 
 
 # ---------------------------------------------------------------------------
@@ -75,6 +121,8 @@ class PredictRequest(BaseModel):
         Région ("NA", "EU", "AF", "AS", ...). Normalisée en majuscules.
     request_id : Optional[str]
         Identifiant de corrélation optionnel fourni par le client.
+        Nettoyé (espaces retirés) et validé (64 caractères max,
+        A-Z a-z 0-9 . _ -). Une chaîne vide équivaut à None.
     """
 
 
@@ -84,6 +132,11 @@ class PredictRequest(BaseModel):
     plan_type: str
     region: str
     request_id: Optional[str] = None
+
+    @field_validator("request_id")
+    @classmethod
+    def _validate_request_id(cls, value: Optional[str]) -> Optional[str]:
+        return normalize_request_id(value)
 
 
 
@@ -229,8 +282,51 @@ def health() -> dict[str, Any]:
 
 
 
+def resolve_request_id(
+    body_id: Optional[str], header_id: Optional[str]
+) -> tuple[str, str]:
+    """
+    Choisit le request_id à utiliser pour une requête.
+
+
+    Ordre de priorité : corps JSON, puis en-tête X-Request-ID, sinon un
+    UUID4 généré par l'API. Toute prédiction a donc un identifiant, ce qui
+    permet de la retrouver dans les logs.
+
+
+    Retour
+    ------
+    (str, str)
+        Tuple (request_id, source) avec source dans
+        {"body", "header", "generated"}.
+
+
+    Exceptions
+    ----------
+    HTTPException
+        400 si l'en-tête X-Request-ID est invalide.
+    """
+    if body_id:
+        return body_id, "body"
+
+    try:
+        header_id = normalize_request_id(header_id)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400, detail=f"En-tête {REQUEST_ID_HEADER} : {exc}"
+        ) from exc
+    if header_id:
+        return header_id, "header"
+
+    return str(uuid.uuid4()), "generated"
+
+
 @app.post("/predict")
-def predict(req: PredictRequest) -> dict[str, Any]:
+def predict(
+    req: PredictRequest,
+    response: Response,
+    x_request_id: Optional[str] = Header(default=None, alias=REQUEST_ID_HEADER),
+) -> dict[str, Any]:
     """
     Endpoint de prédiction de churn.
 
@@ -240,13 +336,21 @@ def predict(req: PredictRequest) -> dict[str, Any]:
     - la probabilité de churn,
     - la latence d'inférence en millisecondes,
     - le nom du modèle utilisé,
-    - l'identifiant de requête (s'il est fourni).
+    - l'identifiant de requête (toujours présent : fourni ou généré).
+
+
+    Le request_id est aussi renvoyé dans l'en-tête X-Request-ID de la
+    réponse, y compris en cas d'erreur 400/500.
 
 
     Paramètres
     ----------
     req : PredictRequest
         Données d'entrée validées par Pydantic.
+    response : Response
+        Réponse FastAPI, utilisée pour poser l'en-tête X-Request-ID.
+    x_request_id : Optional[str]
+        En-tête X-Request-ID, utilisé si le corps n'a pas de request_id.
 
 
     Retour
@@ -258,13 +362,24 @@ def predict(req: PredictRequest) -> dict[str, Any]:
     Exceptions
     ----------
     HTTPException
+        - 400 si l'en-tête X-Request-ID est invalide,
         - 500 si le modèle ne peut pas être chargé,
         - 400 si une erreur survient lors de la prédiction.
     """
+    request_id, request_id_source = resolve_request_id(
+        req.request_id, x_request_id
+    )
+    response.headers[REQUEST_ID_HEADER] = request_id
+    error_headers = {REQUEST_ID_HEADER: request_id}
+
     try:
         model_name, model = load_model_if_needed()
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+        raise HTTPException(
+            status_code=500,
+            detail={"request_id": request_id, "error": str(exc)},
+            headers=error_headers,
+        ) from exc
 
 
     # Normalisation minimale côté API (cohérente avec le prétraitement)
@@ -287,13 +402,18 @@ def predict(req: PredictRequest) -> dict[str, Any]:
     except Exception as exc:
         raise HTTPException(
             status_code=400,
-            detail=f"Erreur de prédiction : {exc}",
+            detail={
+                "request_id": request_id,
+                "error": f"Erreur de prédiction : {exc}",
+            },
+            headers=error_headers,
         ) from exc
     latency_ms = (time.perf_counter() - start) * 1000.0
 
 
     out: dict[str, Any] = {
-        "request_id": req.request_id,
+        "request_id": request_id,
+        "request_id_source": request_id_source,
         "model_version": model_name,
         "prediction": pred,
         "probability": round(proba, 6),
