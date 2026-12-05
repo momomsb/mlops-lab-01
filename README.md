@@ -1,8 +1,9 @@
-# MLOps Lab 01 – Prédiction de churn
+# MLOps Lab 01 jusqu'au 4– Prédiction de churn
 
 Pipeline MLOps minimal autour d'un modèle de prédiction de churn client : génération de données synthétiques, préparation, entraînement, évaluation, enregistrement avec un seuil de qualité (gate F1), service d'inférence via une API, suivi du drift et rollback.
 
 Tout fonctionne en local, sans outil externe : le registre de modèles est un simple dossier de fichiers JSON.
+
 
 ## Fonctionnalités
 
